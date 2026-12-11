@@ -781,89 +781,28 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 	// Get the route bucket for this method and tree path
 	tree, filter := app.treeIndex[methodInt].lookup(treeHash)
 	indexRoute := max(c.getIndexRoute()+1, 0)
-	start := indexRoute
 	// Hoist loop-invariant accessors; nothing changes mid-loop (Next()/RestartRouting re-enter with fresh reads).
 	detectionPath := c.getDetectionPath()
-	head := pathHeadWord(detectionPath)
-	path := c.getPath()
-	values := c.getValues()
-	pathSlashes := c.pathSlashCount(app)
-	firstMatchIndex := c.getFirstMatchIndex()
-	skipNonUse := c.getSkipNonUseRoutes()
-	skipHasParamUse := app.skip.hasParamUse
+	st := customScanState{
+		app:             app,
+		detectionPath:   detectionPath,
+		path:            c.getPath(),
+		values:          c.getValues(),
+		head:            pathHeadWord(detectionPath),
+		pathSlashes:     c.pathSlashCount(app),
+		firstMatchIndex: c.getFirstMatchIndex(),
+		skipNonUse:      c.getSkipNonUseRoutes(),
+		skipHasParamUse: app.skip.hasParamUse,
+	}
 	// As in next; a custom context has nowhere to keep the path's fingerprint
 	// across calls, so pathPrint only lasts this one.
-	var scan *routeScan
-	scanReady := false
-	var pathPrint uint64
 	if filter != nil {
-		scan = &routeScan{}
+		st.scan = &routeScan{}
 	}
 
 	// Loop over the route stack starting from previous index
-	for ; indexRoute < len(tree); indexRoute++ {
-		// Rule routes out before loading them where the bucket has a filter,
-		// else on the leading path bytes before touching the rest of the route
-		matchSlashes := pathSlashes
-		if scan != nil && indexRoute >= start+inlineCandidates {
-			if !scanReady {
-				scan.init(detectionPath, head, pathSlashes)
-				scanReady = true
-			}
-			if indexRoute = scan.skip(filter, indexRoute, start, &pathPrint); indexRoute >= len(tree) {
-				break
-			}
-			matchSlashes = skipSlashFilters
-		} else if tree[indexRoute].prefixRejects(head) {
-			continue
-		}
-
-		// Get *Route
-		route := tree[indexRoute]
-
-		if route.mount {
-			continue
-		}
-
-		// Lookahead pre-resolved the endpoint: skip endpoints already ruled out; middleware still runs.
-		if firstMatchIndex >= 0 && !route.use {
-			if indexRoute < firstMatchIndex {
-				continue
-			}
-			// Reuse the lookahead's params unless param/wildcard middleware may have clobbered them.
-			if indexRoute == firstMatchIndex && !skipHasParamUse && !skipNonUse {
-				c.setRoute(route)
-				c.setMatched(true)
-				if len(route.Handlers) > 0 {
-					c.setIndexHandler(0)
-					c.setIndexRoute(indexRoute)
-					return true, route.Handlers[0](c)
-				}
-				return true, nil
-			}
-		}
-
-		// Check if it matches the request path
-		if !route.match(detectionPath, path, values, matchSlashes) {
-			continue
-		}
-		if skipNonUse && !route.use {
-			continue
-		}
-
-		// Pass route reference and param values
-		c.setRoute(route)
-		// Non use handler matched
-		if !route.use {
-			c.setMatched(true)
-		}
-		// Execute first handler of route
-		if len(route.Handlers) > 0 {
-			c.setIndexHandler(0)
-			c.setIndexRoute(indexRoute)
-			return true, route.Handlers[0](c)
-		}
-		return true, nil // Stop scanning the stack
+	if done, err := st.scanRoutes(c, tree, filter, indexRoute); done {
+		return true, err
 	}
 
 	// If c.Next() does not match, return 404
@@ -877,71 +816,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 		return false, ErrNotFound
 	}
 
-	exists := false
-	methods := app.config.RequestMethods
-	prune := app.skip.methodMaskValid
-	routeMethods := app.skip.routeMethods
-	// See next for lateScan.
-	var lateScan routeScan
-	for i := range methods {
-		// Skip original method
-		if methodInt == i {
-			continue
-		}
-		// Methods with no non-use route can never add an Allow entry.
-		if prune && routeMethods&(uint64(1)<<i) == 0 {
-			continue
-		}
-		// Reset stack index
-		indexRoute := -1
-
-		tree, filter := app.treeIndex[i].lookup(treeHash)
-		if filter != nil {
-			// A filtered bucket is walked as the scan above walks one
-			if scan == nil {
-				scan = &lateScan
-			}
-			if !scanReady {
-				scan.init(detectionPath, head, pathSlashes)
-				scanReady = true
-			}
-			var found bool
-			if indexRoute, found = scan.endpoint(tree, filter, path, values, &pathPrint); found {
-				exists = true
-				c.Append(HeaderAllow, methods[i])
-			}
-			c.setIndexRoute(indexRoute)
-			continue
-		}
-		// Get stack length
-		lenr := len(tree) - 1
-		// Loop over the route stack starting from previous index
-		for indexRoute < lenr {
-			// Increment route index
-			indexRoute++
-			// Get *Route
-			route := tree[indexRoute]
-			// Skip use routes and routes the leading path bytes already rule out
-			if route.use || route.prefixRejects(head) {
-				continue
-			}
-			// Check if it matches the request path
-			// No match, next route
-			if route.match(detectionPath, path, values, pathSlashes) {
-				// We matched
-				exists = true
-				// Add method to Allow header
-				c.Append(HeaderAllow, methods[i])
-				// Break stack loop
-				break
-			}
-		}
-		c.setIndexRoute(indexRoute)
-	}
-	if exists {
-		return false, ErrMethodNotAllowed
-	}
-	return false, ErrNotFound
+	return false, app.methodNotAllowedCustom(c, &st, methodInt, treeHash)
 }
 
 func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {

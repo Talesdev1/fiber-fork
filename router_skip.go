@@ -425,3 +425,221 @@ func (app *App) methodNotAllowed(
 	}
 	return ErrNotFound
 }
+
+// customScanState carries the loop invariants of nextCustom's route walk and
+// the scan it sets up, so the walk and its 405 fallback can share them.
+type customScanState struct {
+	app             *App
+	detectionPath   string
+	path            string
+	values          *[maxParams]string
+	scan            *routeScan
+	lateScan        routeScan
+	head            uint64
+	pathPrint       uint64
+	pathSlashes     int
+	firstMatchIndex int
+	scanReady       bool
+	skipNonUse      bool
+	skipHasParamUse bool
+}
+
+// customWalk is what a route-walk helper tells its caller to do next.
+type customWalk int
+
+const (
+	walkProceed customWalk = iota // test the route at the returned index
+	walkSkip                      // move on to the next index
+	walkStop                      // the walk stops here
+)
+
+// scanStep is where advanceScan leaves the walk: the index to test next and
+// the slash count match is passed for it.
+type scanStep struct {
+	indexRoute   int
+	matchSlashes int
+	action       customWalk
+}
+
+// scanRoutes walks the bucket from indexRoute until a route answers, as next's
+// loop does for a custom context. It reports done along with the handler's error.
+func (st *customScanState) scanRoutes(c CustomCtx, tree []*Route, filter *bucketFilter, indexRoute int) (bool, error) {
+	start := indexRoute
+	for ; indexRoute < len(tree); indexRoute++ {
+		step := st.advanceScan(tree, filter, indexRoute, start)
+		indexRoute = step.indexRoute
+		if step.action == walkStop {
+			break
+		}
+		if step.action == walkSkip {
+			continue
+		}
+
+		// Get *Route
+		route := tree[indexRoute]
+		if route.mount {
+			continue
+		}
+
+		// Lookahead pre-resolved the endpoint: skip endpoints already ruled out; middleware still runs.
+		action, err := st.reuseResolved(c, route, indexRoute)
+		if action == walkStop {
+			return true, err
+		}
+		if action == walkSkip {
+			continue
+		}
+
+		// Check if it matches the request path, then run its first handler.
+		if done, err := st.matchAndRun(c, route, indexRoute, step.matchSlashes); done {
+			return true, err
+		}
+	}
+	return false, nil
+}
+
+// advanceScan rules the candidate at indexRoute out before it is loaded, where
+// the bucket has a filter, else on the leading path bytes.
+func (st *customScanState) advanceScan(tree []*Route, filter *bucketFilter, indexRoute, start int) scanStep {
+	if st.scan != nil && indexRoute >= start+inlineCandidates {
+		if !st.scanReady {
+			st.scan.init(st.detectionPath, st.head, st.pathSlashes)
+			st.scanReady = true
+		}
+		if indexRoute = st.scan.skip(filter, indexRoute, start, &st.pathPrint); indexRoute >= len(tree) {
+			return scanStep{indexRoute: indexRoute, action: walkStop}
+		}
+		return scanStep{indexRoute: indexRoute, matchSlashes: skipSlashFilters, action: walkProceed}
+	}
+	if tree[indexRoute].prefixRejects(st.head) {
+		return scanStep{indexRoute: indexRoute, matchSlashes: st.pathSlashes, action: walkSkip}
+	}
+	return scanStep{indexRoute: indexRoute, matchSlashes: st.pathSlashes, action: walkProceed}
+}
+
+// reuseResolved reports what the walk does with the endpoint the lookahead
+// pre-resolved: walkProceed to test it, walkSkip when it is ruled out, and
+// walkStop when it answered here, with the handler's error.
+func (st *customScanState) reuseResolved(c CustomCtx, route *Route, indexRoute int) (customWalk, error) {
+	if st.firstMatchIndex < 0 || route.use {
+		return walkProceed, nil
+	}
+	if indexRoute < st.firstMatchIndex {
+		return walkSkip, nil
+	}
+	// Reuse the lookahead's params unless param/wildcard middleware may have clobbered them.
+	if indexRoute != st.firstMatchIndex || st.skipHasParamUse || st.skipNonUse {
+		return walkProceed, nil
+	}
+	c.setRoute(route)
+	c.setMatched(true)
+	if len(route.Handlers) == 0 {
+		return walkStop, nil
+	}
+	c.setIndexHandler(0)
+	c.setIndexRoute(indexRoute)
+	return walkStop, route.Handlers[0](c)
+}
+
+// matchAndRun matches the route and runs its first handler, reporting done when
+// the walk must stop along with the handler's error.
+func (st *customScanState) matchAndRun(c CustomCtx, route *Route, indexRoute, matchSlashes int) (bool, error) {
+	if !route.match(st.detectionPath, st.path, st.values, matchSlashes) {
+		return false, nil
+	}
+	if st.skipNonUse && !route.use {
+		return false, nil
+	}
+	// Pass route reference and param values
+	c.setRoute(route)
+	// Non use handler matched
+	if !route.use {
+		c.setMatched(true)
+	}
+	// Execute first handler of route
+	if len(route.Handlers) == 0 {
+		return true, nil
+	}
+	c.setIndexHandler(0)
+	c.setIndexRoute(indexRoute)
+	return true, route.Handlers[0](c)
+}
+
+// methodNotAllowedCustom is the CustomCtx counterpart of methodNotAllowed. A
+// custom context is handed one Append per method, as it always was, so an
+// overridden Append sees the same calls.
+func (app *App) methodNotAllowedCustom(c CustomCtx, st *customScanState, methodInt, treeHash int) error {
+	exists := false
+	methods := app.config.RequestMethods
+	for i, method := range methods {
+		if !st.worthCheckingMethod(i, methodInt) {
+			continue
+		}
+		indexRoute, matched := st.methodMatches(i, treeHash)
+		if matched {
+			exists = true
+			// Add method to Allow header
+			c.Append(HeaderAllow, method)
+		}
+		c.setIndexRoute(indexRoute)
+	}
+	if exists {
+		return ErrMethodNotAllowed
+	}
+	return ErrNotFound
+}
+
+// worthCheckingMethod reports whether methods[i] can add an Allow entry to a
+// request that matched no route of its own method.
+func (st *customScanState) worthCheckingMethod(i, methodInt int) bool {
+	// Skip original method
+	if methodInt == i {
+		return false
+	}
+	// Methods with no non-use route can never add an Allow entry.
+	return !st.app.skip.methodMaskValid || st.app.skip.routeMethods&(uint64(1)<<i) != 0
+}
+
+// methodMatches scans methods[methodIndex]'s bucket for a route that matches,
+// reporting the index it left off at and whether it found one.
+func (st *customScanState) methodMatches(methodIndex, treeHash int) (int, bool) {
+	tree, filter := st.app.treeIndex[methodIndex].lookup(treeHash)
+	// A filtered bucket is walked as the scan above walks one
+	if filter != nil {
+		return st.endpoint(tree, filter)
+	}
+	// Reset stack index
+	indexRoute := -1
+	// Get stack length
+	lenr := len(tree) - 1
+	// Loop over the route stack starting from previous index
+	for indexRoute < lenr {
+		// Increment route index
+		indexRoute++
+		// Get *Route
+		route := tree[indexRoute]
+		// Skip use routes and routes the leading path bytes already rule out
+		if route.use || route.prefixRejects(st.head) {
+			continue
+		}
+		// Check if it matches the request path
+		// No match, next route
+		if route.match(st.detectionPath, st.path, st.values, st.pathSlashes) {
+			return indexRoute, true
+		}
+	}
+	return indexRoute, false
+}
+
+// endpoint walks a filtered bucket for another method, setting the shared scan
+// up on first use as nextCustom's own walk does.
+func (st *customScanState) endpoint(tree []*Route, filter *bucketFilter) (int, bool) {
+	if st.scan == nil {
+		st.scan = &st.lateScan
+	}
+	if !st.scanReady {
+		st.scan.init(st.detectionPath, st.head, st.pathSlashes)
+		st.scanReady = true
+	}
+	return st.scan.endpoint(tree, filter, st.path, st.values, &st.pathPrint)
+}
