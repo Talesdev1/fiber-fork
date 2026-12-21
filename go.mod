@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/gofiber/schema v1.11.1
-	github.com/gofiber/utils/v2 v2.6.6
+	github.com/gofiber/utils/v2 v2.6.7
 	github.com/google/uuid v1.6.0
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-isatty v0.0.24
@@ -27,6 +27,6 @@ require (
 	github.com/philhofer/fwd v1.2.1 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	golang.org/x/net v0.63.0
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.44.0
 )
